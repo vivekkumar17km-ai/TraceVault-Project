@@ -268,4 +268,62 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "windows-${{ github.run_number }}" out/TraceVault-Setup.exe out/TraceVault_Windows_Portable.zip out/SHA256SUMS.txt out/VERIFICATION.md --repo "${{ github.repository }}" --prerelease --title "TraceVault Windows build ${{ github.run_number }} (unsigned)" --notes "Unsigned installer. Gates: install, real 0.9.0 to current upgrade, shortcuts, launch, uninstall, data preservation, reinstall, portable ZIP CRC. See VERIFICATION.md."
+          n -ErrorAction SilentlyContinue) {
+            $md += "## $($j.BaseName)"; $md += ''; $md += '| Step | Status | Detail |'; $md += '|---|---|---|'
+            foreach ($r in @(Get-Content $j.FullName -Raw | ConvertFrom-Json)) { $md += "| $($r.step) | $($r.status) | $(([string]$r.detail) -replace '\|','/') |" }
+            $md += ''
+          }
+          $md += "BEST-EFFORT E2E step outcome: ${{ steps.e2e.outcome }}"
+          $md += ''
+          $md += "BEST-EFFORT Windows backend login/encrypt/decrypt outcome: ${{ steps.backend.outcome }}"
+          $md | Set-Content dist-win/VERIFICATION.md
+          Copy-Item windows-reports/* dist-win -Recurse -Force -ErrorAction SilentlyContinue
+          Get-Content dist-win/VERIFICATION.md
+
+      - name: Upload Windows binaries + checksums + verification report
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          # VERIFIED only if every gate above passed; otherwise UNVERIFIED (binaries are still downloadable for inspection).
+          name: tracevault-windows-${{ job.status == 'success' && 'VERIFIED' || 'UNVERIFIED' }}
+          path: |
+            dist-win/TraceVault-Setup.exe
+            dist-win/TraceVault_Windows_Portable.zip
+            dist-win/SHA256SUMS.txt
+            dist-win/VERIFICATION.md
+            dist-win/*.png
+          if-no-files-found: error
+
+      - name: Upload installer on its own
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraceVault-Setup-${{ job.status == 'success' && 'VERIFIED' || 'UNVERIFIED' }}
+          path: dist-win/TraceVault-Setup.exe
+          if-no-files-found: error
+
+      - name: Upload test reports (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-test-reports
+          path: windows-reports/**
+          if-no-files-found: warn
+
+  publish:
+    if: ${{ inputs.publish_prerelease }}
+    needs: windows-installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tracevault-windows-VERIFIED
+          path: out
+      - name: Create UNSIGNED prerelease (only reached when all gates passed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "windows-${{ github.run_number }}" out/TraceVault-Setup.exe out/TraceVault_Windows_Portable.zip out/SHA256SUMS.txt out/VERIFICATION.md --repo "${{ github.repository }}" --prerelease --title "TraceVault Windows build ${{ github.run_number }} (unsigned)" --notes "Unsigned installer. Gates: install, real 0.9.0 to current upgrade, shortcuts, launch, uninstall, data preservation, reinstall, portable ZIP CRC. See VERIFICATION.md."
           
