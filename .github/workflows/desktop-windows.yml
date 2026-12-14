@@ -1,0 +1,271 @@
+name: desktop-windows
+# v39.5. Builds and VERIFIES the real Windows desktop app on GitHub-hosted Windows runners (Node 22).
+# STATUS: this exact file has not yet been executed on GitHub. Its scripts are parser-checked only. The first run is the first real test.
+#
+# PHONE-FRIENDLY START: the repository needs only (1) this file at .github/workflows/desktop-windows.yml and
+# (2) the TraceVault_*.zip source archive in the repository root. Every job unpacks the ZIP if package.json is absent.
+on:
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: "Publish an UNSIGNED prerelease after every job passes"
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source (repository tree, or unpack the uploaded source ZIP)
+        shell: bash
+        run: |
+          if [ ! -f package.json ]; then
+            z=$(ls TraceVault_*.zip 2>/dev/null | head -n1 || true)
+            [ -n "$z" ] || { echo "::error::no package.json and no TraceVault_*.zip in the repository root"; exit 1; }
+            unzip -q -o "$z"
+          fi
+          test -f package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require Node 22
+        shell: bash
+        run: |
+          node -v
+          case "$(node -v)" in v22.*) ;; *) echo "::error::Node 22 required"; exit 1;; esac
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run verify:release-gate
+      - run: npm run test:unit
+      - run: npm run build   # must precede test:desktop (the tests serve dist/)
+      - run: npm run test:desktop
+      - run: npm audit --omit=dev --audit-level=high
+
+  windows-dpapi-smoke:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source (repository tree, or unpack the uploaded source ZIP)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path package.json)) {
+            $z = Get-ChildItem -Filter 'TraceVault_*.zip' | Select-Object -First 1
+            if (-not $z) { throw 'no package.json and no TraceVault_*.zip in the repository root' }
+            Expand-Archive -Path $z.FullName -DestinationPath . -Force
+          }
+          if (-not (Test-Path package.json)) { throw 'package.json missing after unpack' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require Node 22
+        shell: pwsh
+        run: |
+          node -v
+          if (-not (node -v).StartsWith('v22.')) { throw 'Node 22 required' }
+      - run: npm ci
+      - name: Stage SMOKE variant (never released)
+        shell: pwsh
+        run: |
+          node scripts/stage-desktop.mjs --smoke
+          if ($LASTEXITCODE -ne 0) { throw "stage-desktop failed ($LASTEXITCODE)" }
+      - name: Unpack smoke app (real Windows Electron)
+        shell: pwsh
+        run: |
+          npx electron-builder --win dir --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder failed ($LASTEXITCODE)" }
+          if (-not (Test-Path release/win-unpacked/TraceVault.exe)) { throw 'win-unpacked/TraceVault.exe missing' }
+      - name: Real DPAPI / safeStorage + Electron runtime smoke
+        shell: pwsh
+        run: ./scripts/windows-smoke-test.ps1 -Exe "$PWD/release/win-unpacked/TraceVault.exe" -ReportDir windows-reports
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dpapi-smoke-report
+          path: windows-reports/**
+          if-no-files-found: warn
+
+  windows-installer:
+    needs: [verify, windows-dpapi-smoke]
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source (repository tree, or unpack the uploaded source ZIP)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path package.json)) {
+            $z = Get-ChildItem -Filter 'TraceVault_*.zip' | Select-Object -First 1
+            if (-not $z) { throw 'no package.json and no TraceVault_*.zip in the repository root' }
+            Expand-Archive -Path $z.FullName -DestinationPath . -Force
+          }
+          if (-not (Test-Path package.json)) { throw 'package.json missing after unpack' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require Node 22
+        shell: pwsh
+        run: |
+          node -v
+          if (-not (node -v).StartsWith('v22.')) { throw 'Node 22 required' }
+      - run: npm ci
+
+      - name: Build RELEASE NSIS installer (clean output dirs)
+        id: build
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force release, release-old, desktop-stage, desktop-dist-smoke, dist-win, test-fixtures, windows-reports -ErrorAction SilentlyContinue
+          npm run desktop:pack:win
+          if ($LASTEXITCODE -ne 0) { throw "desktop:pack:win failed ($LASTEXITCODE)" }
+          $i = Get-ChildItem release -Filter 'TraceVault-Setup-*.exe' | Select-Object -First 1
+          if (-not $i) { throw 'installer not produced' }
+          New-Item -ItemType Directory -Force dist-win | Out-Null
+          Copy-Item $i.FullName dist-win/TraceVault-Setup.exe
+          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          "TV_VERSION=$v" | Add-Content $env:GITHUB_ENV
+          Write-Host "built $($i.Name) -> dist-win/TraceVault-Setup.exe (version $v)"
+
+      - name: Build older 0.9.0 installer (TEST FIXTURE ONLY, never published) for the real-upgrade test
+        shell: pwsh
+        run: |
+          npx electron-builder --win nsis --x64 --publish never "-c.extraMetadata.version=0.9.0" "-c.directories.output=release-old"
+          if ($LASTEXITCODE -ne 0) { throw "old-version build failed ($LASTEXITCODE)" }
+          $o = Get-ChildItem release-old -Filter 'TraceVault-Setup-*.exe' | Select-Object -First 1
+          if (-not $o) { throw 'old installer not produced' }
+          New-Item -ItemType Directory -Force test-fixtures | Out-Null
+          Copy-Item $o.FullName test-fixtures/TraceVault-Setup-0.9.0-TESTONLY.exe
+
+      - name: Build portable ZIP (same build as the installer)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path release/win-unpacked/TraceVault.exe)) { throw 'win-unpacked missing' }
+          $stage = Join-Path $env:RUNNER_TEMP 'TraceVault-Windows-Portable'
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          Copy-Item release/win-unpacked $stage -Recurse
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          if (-not (Test-Path $seven)) { throw '7-Zip not found' }
+          & $seven a -tzip -mx=5 "$PWD/dist-win/TraceVault_Windows_Portable.zip" $stage | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z a failed ($LASTEXITCODE)" }
+
+      - name: Checksums (SHA-256)
+        shell: pwsh
+        run: |
+          $lines = foreach ($n in 'TraceVault-Setup.exe', 'TraceVault_Windows_Portable.zip') { $f = Join-Path dist-win $n; "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $n" }
+          [IO.File]::WriteAllText("$PWD/dist-win/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
+          Get-Content dist-win/SHA256SUMS.txt
+          Get-ChildItem dist-win | Format-Table Name, Length
+
+      - name: GATE - installer lifecycle (install, REAL upgrade 0.9.0 to current, shortcuts, launch, uninstall, data preservation, reinstall)
+        shell: pwsh
+        run: ./scripts/windows-install-test.ps1 -Installer "$PWD/dist-win/TraceVault-Setup.exe" -OldInstaller "$PWD/test-fixtures/TraceVault-Setup-0.9.0-TESTONLY.exe" -OldVersion 0.9.0 -NewVersion $env:TV_VERSION -ReportDir windows-reports
+
+      - name: GATE - portable ZIP (7-Zip CRC test, extract, compare, launch)
+        shell: pwsh
+        run: ./scripts/windows-portable-test.ps1 -Zip "$PWD/dist-win/TraceVault_Windows_Portable.zip" -Unpacked "$PWD/release/win-unpacked" -ReportDir windows-reports
+
+      - name: BEST-EFFORT - backend on Windows (login, encrypt, decrypt, persistence, tamper fail-closed; not the installed UI)
+        id: backend
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          npx tsx --test backend/tests/e2e_running_server.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "backend e2e exit $LASTEXITCODE" }
+
+      - name: Install for end-to-end launch test
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\TraceVault'
+          $p = Start-Process "$PWD/dist-win/TraceVault-Setup.exe" -ArgumentList '/S', "/D=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "install exit $($p.ExitCode)" }
+
+      - name: BEST-EFFORT - release build end-to-end launch (UI Automation, DPAPI unlock on relaunch, screenshots)
+        id: e2e
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows-launch-e2e.ps1 -Exe "$env:LOCALAPPDATA\Programs\TraceVault\TraceVault.exe" -ReportDir windows-reports
+          if ($LASTEXITCODE -ne 0) { throw "e2e exit $LASTEXITCODE" }
+
+      - name: Uninstall after end-to-end test
+        if: always()
+        shell: pwsh
+        run: |
+          $u = Join-Path $env:LOCALAPPDATA 'Programs\TraceVault\Uninstall TraceVault.exe'
+          if (Test-Path $u) { Start-Process $u -ArgumentList '/S' -Wait }
+
+      - name: Verification summary (written into the downloadable artifact)
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-win, windows-reports | Out-Null
+          $md = @('# TraceVault Windows verification', '', "Commit: $env:GITHUB_SHA  Run: $env:GITHUB_RUN_ID  Node: $(node -v)", '')
+          foreach ($j in Get-ChildItem windows-reports -Filter *.json -ErrorAction SilentlyContinue) {
+            $md += "## $($j.BaseName)"; $md += ''; $md += '| Step | Status | Detail |'; $md += '|---|---|---|'
+            foreach ($r in @(Get-Content $j.FullName -Raw | ConvertFrom-Json)) { $md += "| $($r.step) | $($r.status) | $(([string]$r.detail) -replace '\|','/') |" }
+            $md += ''
+          }
+          $md += "BEST-EFFORT E2E step outcome: ${{ steps.e2e.outcome }}"
+          $md += ''
+          $md += "BEST-EFFORT Windows backend login/encrypt/decrypt outcome: ${{ steps.backend.outcome }}"
+          $md | Set-Content dist-win/VERIFICATION.md
+          Copy-Item windows-reports/* dist-win -Recurse -Force -ErrorAction SilentlyContinue
+          Get-Content dist-win/VERIFICATION.md
+
+      - name: Upload Windows binaries + checksums + verification report
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          # VERIFIED only if every gate above passed; otherwise UNVERIFIED (binaries are still downloadable for inspection).
+          name: tracevault-windows-${{ job.status == 'success' && 'VERIFIED' || 'UNVERIFIED' }}
+          path: |
+            dist-win/TraceVault-Setup.exe
+            dist-win/TraceVault_Windows_Portable.zip
+            dist-win/SHA256SUMS.txt
+            dist-win/VERIFICATION.md
+            dist-win/*.png
+          if-no-files-found: error
+
+      - name: Upload installer on its own
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraceVault-Setup-${{ job.status == 'success' && 'VERIFIED' || 'UNVERIFIED' }}
+          path: dist-win/TraceVault-Setup.exe
+          if-no-files-found: error
+
+      - name: Upload test reports (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-test-reports
+          path: windows-reports/**
+          if-no-files-found: warn
+
+  publish:
+    if: ${{ inputs.publish_prerelease }}
+    needs: windows-installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tracevault-windows-VERIFIED
+          path: out
+      - name: Create UNSIGNED prerelease (only reached when all gates passed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "windows-${{ github.run_number }}" out/TraceVault-Setup.exe out/TraceVault_Windows_Portable.zip out/SHA256SUMS.txt out/VERIFICATION.md --repo "${{ github.repository }}" --prerelease --title "TraceVault Windows build ${{ github.run_number }} (unsigned)" --notes "Unsigned installer. Gates: install, real 0.9.0 to current upgrade, shortcuts, launch, uninstall, data preservation, reinstall, portable ZIP CRC. See VERIFICATION.md."
+          
